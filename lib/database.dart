@@ -684,7 +684,29 @@ class AppDatabase extends _$AppDatabase {
   }
   
   Future<List<StopMark>> getStopMarksForSong(int songId) =>
-      (select(stopMarks)..where((t) => t.songId.equals(songId))).get();
+      (select(stopMarks)..where((t) => t.songId.equals(songId) & t.playlistSongId.isNull())).get();
+
+  Future<List<StopMark>> getStopMarksForPlaylistSong(int playlistSongId, int songId) async {
+    final psRow = await (select(playlistSongs)..where((t) => t.id.equals(playlistSongId))).getSingleOrNull();
+    final override = psRow?.stopMarksOverride;
+
+    if (override == false) {
+      return const [];
+    }
+
+    final customMarks = await (select(stopMarks)..where((t) => t.playlistSongId.equals(playlistSongId))).get();
+
+    if (override == true) {
+      return customMarks;
+    }
+
+    // override == null (výchozí režim): vlastní pokud existují, jinak sdílené
+    if (customMarks.isNotEmpty) {
+      return customMarks;
+    }
+
+    return await getStopMarksForSong(songId);
+  }
 
   Future<int> deleteStopMark(int id) => (delete(stopMarks)..where((t) => t.id.equals(id))).go();
 
@@ -1063,10 +1085,22 @@ class AppDatabase extends _$AppDatabase {
       if (entry['introDuration'] == null) entry.remove('introDuration');
       // Zarážky – DB kotvy + direktivy v content se přenesou s obsahem, ale pro DB sync posíláme i stopMarks
       try {
-        final marks = await getStopMarksForSong(s.id);
-        if (marks.isNotEmpty) {
+        final customMarks = await (select(stopMarks)..where((t) => t.playlistSongId.equals(w.playlistSongId))).get();
+        final sharedMarks = await (select(stopMarks)..where((t) => t.songId.equals(s.id) & t.playlistSongId.isNull())).get();
+
+        List<StopMark> exportMarks = [];
+        if (w.stopMarksOverride == true) {
+          exportMarks = customMarks; // včetně prázdného seznamu
+        } else if (w.stopMarksOverride == false) {
+          exportMarks = []; // zcela vypnuto
+        } else {
+          // null: vlastní pokud existují, jinak sdílené
+          exportMarks = customMarks.isNotEmpty ? customMarks : sharedMarks;
+        }
+
+        if (w.stopMarksOverride == true || exportMarks.isNotEmpty) {
           entry['stopMarks'] = [
-            for (final m in marks)
+            for (final m in exportMarks)
               {
                 if (m.lineText != null && m.lineText!.isNotEmpty) 'lineText': m.lineText,
                 if (m.lineIndex != null) 'lineIndex': m.lineIndex,
@@ -1171,7 +1205,7 @@ class AppDatabase extends _$AppDatabase {
           else introDuration = double.tryParse(m['introDuration'].toString());
         }
         // v3: stopMarks volitelné [{lineText,lineIndex,bars}]
-        List<Map<String, dynamic>> stopMarks = [];
+        List<Map<String, dynamic>> parsedStopMarks = [];
         bool hasStopMarksKey = m.containsKey('stopMarks');
         if (m['stopMarks'] is List) {
           for (final sm in (m['stopMarks'] as List)) {
@@ -1185,7 +1219,7 @@ class AppDatabase extends _$AppDatabase {
             if (mm.containsKey('lineIndex') && mm['lineIndex'] != null) {
               li = mm['lineIndex'] is int ? mm['lineIndex'] as int : int.tryParse(mm['lineIndex'].toString());
             }
-            stopMarks.add({'lineText': lt, 'lineIndex': li, 'bars': bars});
+            parsedStopMarks.add({'lineText': lt, 'lineIndex': li, 'bars': bars});
           }
         }
         // v5: přenosová identita výskytu; null u starších souborů.
@@ -1212,7 +1246,7 @@ class AppDatabase extends _$AppDatabase {
             if (!k.startsWith('_')) droppedKeys.add(k);
           }
         }
-        parsedSongs.add({'title': title, 'artist': artist, 'duration': duration, 'tempo': tempo, 'scrollSpeed': scrollSpeed, 'fontSize': fontSize, 'introDuration': introDuration, 'content': m['content'], 'stopMarks': stopMarks, 'hasStopMarksKey': hasStopMarksKey, 'occurrenceId': occurrenceIdRaw, 'stopMarksOverride': override});
+        parsedSongs.add({'title': title, 'artist': artist, 'duration': duration, 'tempo': tempo, 'scrollSpeed': scrollSpeed, 'fontSize': fontSize, 'introDuration': introDuration, 'content': m['content'], 'stopMarks': parsedStopMarks, 'hasStopMarksKey': hasStopMarksKey, 'occurrenceId': occurrenceIdRaw, 'stopMarksOverride': override});
         if (duration != null && duration > 0) {
           if (totalDurationShared == 0) totalDurationShared += duration;
         } else {
@@ -1408,14 +1442,16 @@ class AppDatabase extends _$AppDatabase {
           if (needsDiacritic && title.isNotEmpty) {
             sharedDiacriticBySongId[song.id] = {'newTitle': title, 'newArtist': artist.isNotEmpty ? artist : song.artist};
           }
-          // v3: zarážky – uložit pro pozdější zápis do DB (pouze pokud klíč existoval v JSON)
+          // v3: zarážky – zpracování a uložení k playlistSongId
           final hasKey = (entry['hasStopMarksKey'] as bool?) ?? false;
+          final marks = (entry['stopMarks'] as List<Map<String, dynamic>>?) ?? const [];
+          // Také zachováme sdílené zarážky pro songId jako fallback, pokud nešlo o explicitní výskyt
           if (hasKey) {
-            final marks = (entry['stopMarks'] as List<Map<String, dynamic>>?) ?? const [];
             sharedStopMarksBySongId[song.id] = List<Map<String, dynamic>>.from(marks);
           }
           final currentOrder = order++;
 
+          int targetPlaylistSongId = 0;
           if (isIdentifiedFormat) {
             // 1) Párování výskytu dle occurrenceId – UPDATE bez změny identity.
             PlaylistSong? target;
@@ -1440,10 +1476,8 @@ class AppDatabase extends _$AppDatabase {
               }
             }
             if (target != null) {
-              // id si uložíme předem – uvnitř closure se typ target
-              // nepropaguje (Dart flow analysis).
-              final targetId = target.id;
-              await (update(playlistSongs)..where((t) => t.id.equals(targetId)))
+              targetPlaylistSongId = target.id;
+              await (update(playlistSongs)..where((t) => t.id.equals(targetPlaylistSongId)))
                   .write(PlaylistSongsCompanion(
                 songId: Value(song.id),
                 orderIndex: Value(currentOrder),
@@ -1455,7 +1489,7 @@ class AppDatabase extends _$AppDatabase {
             } else {
               final newOcc =
                   occurrenceIdRaw.isNotEmpty ? occurrenceIdRaw : _newUuidV4();
-              await into(playlistSongs).insert(PlaylistSongsCompanion.insert(
+              targetPlaylistSongId = await into(playlistSongs).insert(PlaylistSongsCompanion.insert(
                 playlistId: playlistId,
                 songId: song.id,
                 orderIndex: Value(currentOrder),
@@ -1468,10 +1502,8 @@ class AppDatabase extends _$AppDatabase {
             }
           } else {
             // Legacy v3/v4 bez identit: vložit první výskyt téže písně
-            // (staré chování insertOrIgnore – druhý výskyt bez identity
-            // by byl nejednoznačný).
             if (insertedSongIds.add(song.id)) {
-              await into(playlistSongs).insert(PlaylistSongsCompanion.insert(
+              targetPlaylistSongId = await into(playlistSongs).insert(PlaylistSongsCompanion.insert(
                 playlistId: playlistId,
                 songId: song.id,
                 orderIndex: Value(currentOrder),
@@ -1481,6 +1513,34 @@ class AppDatabase extends _$AppDatabase {
                 stopMarksOverride: Value(stopMarksOverride),
                 occurrenceId: _newUuidV4(),
               ));
+            } else {
+              // Pokud už v insertedSongIds byla (v legacy módu bez identit), najdeme její řádek
+              final existingRow = await (select(playlistSongs)
+                    ..where((t) => t.playlistId.equals(playlistId) & t.songId.equals(song.id))
+                    ..orderBy([(t) => OrderingTerm(expression: t.id, mode: OrderingMode.desc)])
+                    ..limit(1))
+                  .getSingleOrNull();
+              targetPlaylistSongId = existingRow?.id ?? 0;
+            }
+          }
+
+          // Uložení vlastních stop značek k playlistSongId
+          if (targetPlaylistSongId > 0) {
+            await (delete(stopMarks)..where((t) => t.playlistSongId.equals(targetPlaylistSongId))).go();
+            if (hasKey) {
+              for (final m in marks) {
+                final lt = (m['lineText'] ?? '').toString();
+                final li = m['lineIndex'] as int?;
+                final bars = (m['bars'] as int?) ?? 2;
+                await into(stopMarks).insert(StopMarksCompanion.insert(
+                  songId: song.id,
+                  positionRatio: 0,
+                  durationBars: bars.clamp(1, 16).toInt(),
+                  lineIndex: Value(li),
+                  lineText: Value(lt.isEmpty ? null : lt),
+                  playlistSongId: Value(targetPlaylistSongId),
+                ));
+              }
             }
           }
           // content pro existující aktualizujeme po transakci (aktualizovat case 2)
@@ -1584,21 +1644,21 @@ class AppDatabase extends _$AppDatabase {
       }
     });
 
-    // v3: zapsat zarážky pro již existující písně (přepsat – pokud PC poslal stopMarks, považuje se za zdroj pravdy)
+    // v3: zapsat sdílené zarážky pro již existující písně (playlistSongId IS NULL)
     for (final e in sharedStopMarksBySongId.entries) {
       final songId = e.key;
       final marks = e.value;
-      await (delete(stopMarks)..where((t) => t.songId.equals(songId))).go();
+      await (delete(stopMarks)..where((t) => t.songId.equals(songId) & t.playlistSongId.isNull())).go();
       for (final m in marks) {
         final lt = (m['lineText'] ?? '').toString();
         final li = m['lineIndex'] as int?;
         final bars = (m['bars'] as int?) ?? 2;
         if (li != null) {
-          await into(stopMarks).insert(StopMarksCompanion.insert(songId: songId, positionRatio: 0, durationBars: bars.clamp(1, 16).toInt(), lineIndex: Value(li), lineText: Value(lt.isEmpty ? null : lt)));
+          await into(stopMarks).insert(StopMarksCompanion.insert(songId: songId, positionRatio: 0, durationBars: bars.clamp(1, 16).toInt(), lineIndex: Value(li), lineText: Value(lt.isEmpty ? null : lt), playlistSongId: const Value(null)));
         } else if (lt.isNotEmpty) {
-          await into(stopMarks).insert(StopMarksCompanion.insert(songId: songId, positionRatio: 0, durationBars: bars.clamp(1, 16).toInt(), lineText: Value(lt)));
+          await into(stopMarks).insert(StopMarksCompanion.insert(songId: songId, positionRatio: 0, durationBars: bars.clamp(1, 16).toInt(), lineText: Value(lt), playlistSongId: const Value(null)));
         } else if (marks.isNotEmpty) {
-          await into(stopMarks).insert(StopMarksCompanion.insert(songId: songId, positionRatio: 0, durationBars: bars.clamp(1, 16).toInt()));
+          await into(stopMarks).insert(StopMarksCompanion.insert(songId: songId, positionRatio: 0, durationBars: bars.clamp(1, 16).toInt(), playlistSongId: const Value(null)));
         }
       }
     }

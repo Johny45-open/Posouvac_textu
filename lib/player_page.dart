@@ -135,6 +135,7 @@ int? nextContentLineAfterPause(int d, List<List<ChordProElement>> lines) {
 List<StopMarkTarget> buildStopMarkTargets({
   required String content,
   required List<StopMark> dbMarks,
+  bool ignoreDirectives = false,
   void Function(String message)? onWarning,
 }) {
   final lines = ChordProParser.orderedLines(content);
@@ -148,18 +149,20 @@ List<StopMarkTarget> buildStopMarkTargets({
   }
 
   // 1) Zarážky z direktiv v textu – spouštěcí řádek je řádek direktivy.
-  for (final mark in ChordProParser.stopMarksInLines(content)) {
-    final d = mark.index;
-    final anchor = nextContentLineAfterPause(d, lines);
-    final t = StopMarkTarget(
-      bars: mark.bars > 0 ? mark.bars : 2,
-      lineIndex: d,
-      anchorLineIndex: anchor,
-      fromDirective: true,
-    );
-    targets.add(t);
-    register(d, t);
-    register(anchor, t);
+  if (!ignoreDirectives) {
+    for (final mark in ChordProParser.stopMarksInLines(content)) {
+      final d = mark.index;
+      final anchor = nextContentLineAfterPause(d, lines);
+      final t = StopMarkTarget(
+        bars: mark.bars > 0 ? mark.bars : 2,
+        lineIndex: d,
+        anchorLineIndex: anchor,
+        fromDirective: true,
+      );
+      targets.add(t);
+      register(d, t);
+      register(anchor, t);
+    }
   }
 
   // 2) Zarážky z databáze – párují se s direktivou, jinak vlastní cíl.
@@ -276,10 +279,16 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   int _countdown = 0;
   int _transpose = 0;
   List<StopMark> _stopMarks = [];
+  bool? _stopMarksOverride;
   List<StopMarkTarget> _resolvedStopMarks = [];
   final Set<StopMarkTarget> _triggeredMarks = {};
   Map<int, double> _lineOffsets = {};
   Set<int> _anchorLines = {};
+
+  /// Píseň už byla někdy spuštěna v této relaci (první start = od nuly).
+  bool _hasStarted = false;
+  /// Posuv dosáhl konce písně (příští spuštění začne od nuly).
+  bool _songFinished = false;
 
   /// Kurzor ručního náhledu - index dalšího řádku k ohlášení při zastaveném posuvu.
   int? _manualPreviewCursor;
@@ -484,13 +493,23 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     } catch (_) {}
     if (cancelled()) return;
 
-    // Začínáme vždy od začátku textu, aby první zpívaný řádek seděl s "TEĎ".
-    // Náhled dalšího řádku ("Přečíst kde jsem") zůstává před startem k dispozici.
+    // První spuštění začíná od začátku; obnovení po pozastavení pokračuje
+    // přesně od uloženého aktuálního offsetu ScrollControlleru.
     if (_scrollController.hasClients) {
       try {
-        _scrollController.jumpTo(0);
+        if (_songFinished) {
+          // Přehráno do konce → nový běh začíná od nuly.
+          _scrollController.jumpTo(0);
+          _triggeredMarks.clear();
+          _songFinished = false;
+        } else if (!_hasStarted) {
+          // První start této písně v této relaci.
+          _scrollController.jumpTo(0);
+        }
+        // Jinak ponechat aktuální offset (pokračování po pozastavení).
       } catch (_) {}
     }
+    _hasStarted = true;
     setState(() {
       _isPreparing = true;
       _isScrolling = false;
@@ -564,6 +583,11 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     _concertService = ConcertAccessibilityService(tts: _tts);
     _scrollAnimationController = AnimationController(vsync: this);
     _scrollAnimationController.addListener(_onAnimationUpdate);
+    _scrollAnimationController.addStatusListener((status) {
+      if (status == AnimationStatus.completed) {
+        setState(() => _songFinished = true);
+      }
+    });
     _loadConcertPrefs();
     _loadSongData();
     _concertChannel.setMethodCallHandler(_handleConcertMethod);
@@ -737,6 +761,7 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   }
 
   Future<void> _handleStopMarkTarget(StopMarkTarget mark) async {
+    final int markGen = _startGeneration;
     final bars = mark.bars > 0 ? mark.bars : 2;
     _scrollAnimationController.stop();
     _tts.speak(AppStrings.stopMarkMessage(bars));
@@ -747,15 +772,15 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     // Pokud je pauza delší než 2 sekundy, zavibrujeme sekundu před koncem jako varování
     if (totalMs > 2000) {
       await Future.delayed(Duration(milliseconds: totalMs - 1000));
-      if (mounted && _isScrolling) HapticFeedback.vibrate(); 
+      if (mounted && _isScrolling && markGen == _startGeneration) HapticFeedback.vibrate(); 
       await Future.delayed(const Duration(milliseconds: 500));
-      if (mounted && _isScrolling) HapticFeedback.vibrate(); 
+      if (mounted && _isScrolling && markGen == _startGeneration) HapticFeedback.vibrate(); 
       await Future.delayed(const Duration(milliseconds: 500));
     } else {
       await Future.delayed(Duration(milliseconds: totalMs));
     }
 
-    if (mounted && _isScrolling) {
+    if (mounted && _isScrolling && markGen == _startGeneration) {
       _tts.speak(AppStrings.stopMarkResumeMessage);
       HapticFeedback.vibrate();
       _manualPreviewCursor = null;
@@ -767,13 +792,22 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     try {
       final song = await (widget.db.select(widget.db.songs)..where((s) => s.id.equals(widget.songId))).getSingle();
       _song = song;
-      _stopMarks = await widget.db.getStopMarksForSong(widget.songId);
+
+      final psId = await _resolvePlaylistSongId();
+      bool? stopMarksOverride;
+      if (psId != null) {
+        _stopMarks = await widget.db.getStopMarksForPlaylistSong(psId, widget.songId);
+        final psRow = await (widget.db.select(widget.db.playlistSongs)..where((t) => t.id.equals(psId))).getSingleOrNull();
+        stopMarksOverride = psRow?.stopMarksOverride;
+      } else {
+        _stopMarks = await widget.db.getStopMarksForSong(widget.songId);
+      }
+      _stopMarksOverride = stopMarksOverride;
 
       final prefs = await SharedPreferences.getInstance();
       final globalFontSize = prefs.getDouble('fontSize') ?? 24.0;
 
       double? effectiveTempo = song.tempo;
-      final psId = await _resolvePlaylistSongId();
       if (psId != null) {
         final pt = await widget.db.getPlaylistSongTempoById(psId);
         if (pt != null) effectiveTempo = pt;
@@ -800,6 +834,9 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
             _loadedContent = content;
             _isLoading = false;
             _manualPreviewCursor = null;
+            _songFinished = false;
+            _hasStarted = false;
+            _triggeredMarks.clear();
           });
           await _buildResolvedStopMarks();
         }
@@ -828,6 +865,7 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     final targets = buildStopMarkTargets(
       content: content,
       dbMarks: _stopMarks,
+      ignoreDirectives: _stopMarksOverride == true || _stopMarksOverride == false,
       onWarning: warnings.add,
     );
     for (final w in warnings) {
@@ -843,7 +881,15 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   }
 
   Future<void> _reloadStopMarks() async {
-    _stopMarks = await widget.db.getStopMarksForSong(widget.songId);
+    final psId = await _resolvePlaylistSongId();
+    if (psId != null) {
+      _stopMarks = await widget.db.getStopMarksForPlaylistSong(psId, widget.songId);
+      final psRow = await (widget.db.select(widget.db.playlistSongs)..where((t) => t.id.equals(psId))).getSingleOrNull();
+      _stopMarksOverride = psRow?.stopMarksOverride;
+    } else {
+      _stopMarks = await widget.db.getStopMarksForSong(widget.songId);
+      _stopMarksOverride = null;
+    }
     await _buildResolvedStopMarks();
   }
 
@@ -1045,6 +1091,15 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
                     ElevatedButton.icon(icon: const Icon(Icons.list), label: const Text("SPRÁVA PAUZ"), onPressed: _manageStopMarks),
                   ],
                 ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.maxFinite,
+                  child: ElevatedButton.icon(
+                    icon: const Icon(Icons.edit),
+                    label: const Text("Pauza s vlastní délkou"),
+                    onPressed: _addStopMark,
+                  ),
+                ),
                 const SizedBox(height: 16),
               ],
             ),
@@ -1156,6 +1211,8 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
       _isPreparing = false;
       _countdown = 0;
       _showGoCue = false;
+      _songFinished = _scrollController.hasClients &&
+          _scrollController.offset >= _scrollController.position.maxScrollExtent - 10;
     });
 
     // Pokud jsme v režimu Setlist a došli jsme na konec, nabídneme další píseň
