@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'database.dart';
+import 'mix_model.dart';
 import 'chord_display_widget.dart';
 import 'chord_pro_parser.dart';
 import 'chord_transposer.dart';
@@ -217,7 +218,7 @@ List<StopMarkTarget> buildStopMarkTargets({
 }
 
 class PlayerPage extends StatefulWidget {
-  final int songId;
+  final int? songId;
   final AppDatabase db;
   final List<PlaylistOccurrenceRef>? setlistEntries;
   final List<int>? setlistIds;
@@ -225,16 +226,26 @@ class PlayerPage extends StatefulWidget {
   final int? playlistSongId;
   final String? occurrenceId;
 
+  /// Režim Směska: dočasná fronta skladeb bez zápisu do databáze.
+  final List<MixSong>? mixSongs;
+  final String? mixName;
+  final int? mixIndex;
+
   const PlayerPage({
     super.key,
-    required this.songId,
+    this.songId,
     required this.db,
     this.setlistEntries,
     this.setlistIds,
     this.playlistId,
     this.playlistSongId,
     this.occurrenceId,
+    this.mixSongs,
+    this.mixName,
+    this.mixIndex,
   });
+
+  bool get isMixMode => mixSongs != null && mixSongs!.isNotEmpty;
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -285,6 +296,11 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   Map<int, double> _lineOffsets = {};
   Set<int> _anchorLines = {};
 
+  /// Dočasná fronta Směsky v paměti (žádný zápis do databáze).
+  List<MixSong> _mixSongs = [];
+  String? _mixName;
+  int _mixIndex = 0;
+
   /// Píseň už byla někdy spuštěna v této relaci (první start = od nuly).
   bool _hasStarted = false;
   /// Posuv dosáhl konce písně (příští spuštění začne od nuly).
@@ -305,7 +321,7 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
       if (idx != -1) return idx;
     }
     // Fallback: první výskyt songId
-    return widget.setlistEntries!.indexWhere((e) => e.songId == widget.songId);
+    return widget.setlistEntries!.indexWhere((e) => e.songId == widget.songId!);
   }
 
   /// Bezpečné získání playlistSongId pro čtení/zápis tempa, pokud není přímo zadán (etapa E1).
@@ -313,29 +329,30 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     if (widget.playlistSongId != null) return widget.playlistSongId;
     if (widget.playlistId == null) return null;
     if (widget.setlistEntries != null && widget.setlistEntries!.isNotEmpty) {
-      final match = widget.setlistEntries!.where((e) => e.songId == widget.songId).toList();
+      final match = widget.setlistEntries!.where((e) => e.songId == widget.songId!).toList();
       if (match.isNotEmpty) return match.first.playlistSongId;
     }
     try {
       final occurrences = await widget.db.getPlaylistOccurrences(widget.playlistId!);
-      final match = occurrences.where((e) => e.songId == widget.songId).toList();
+      final match = occurrences.where((e) => e.songId == widget.songId!).toList();
       if (match.isNotEmpty) return match.first.playlistSongId;
     } catch (_) {}
     return null;
   }
 
   Future<void> _saveSettings({double? customFontSize}) async {
+    if (widget.isMixMode) return;
     final psId = await _resolvePlaylistSongId();
     if (psId != null) {
       await widget.db.updatePlaylistSongTempoById(psId, _bpm);
       await widget.db.updatePlaylistSongSettingsById(psId, scrollSpeed: _scrollMultiplier, introDuration: _introDuration);
       if (customFontSize != null) {
-        await widget.db.updateSongSettings(widget.songId, null, null, customFontSize, _scrollMultiplier);
+        await widget.db.updateSongSettings(widget.songId!, null, null, customFontSize, _scrollMultiplier);
       }
     } else if (widget.playlistId != null) {
-      await widget.db.updateSongSettings(widget.songId, _bpm, _introDuration, customFontSize ?? _fontSize, _scrollMultiplier);
+      await widget.db.updateSongSettings(widget.songId!, _bpm, _introDuration, customFontSize ?? _fontSize, _scrollMultiplier);
     } else {
-      await widget.db.updateSongSettings(widget.songId, _bpm, _introDuration, customFontSize ?? _fontSize, _scrollMultiplier);
+      await widget.db.updateSongSettings(widget.songId!, _bpm, _introDuration, customFontSize ?? _fontSize, _scrollMultiplier);
     }
   }
 
@@ -578,6 +595,11 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   @override
   void initState() {
     super.initState();
+    if (widget.isMixMode) {
+      _mixSongs = widget.mixSongs ?? [];
+      _mixIndex = widget.mixIndex ?? 0;
+      _mixName = widget.mixName;
+    }
     _tts.setLanguage("cs-CZ");
     _tts.setSpeechRate(0.5);
     _concertService = ConcertAccessibilityService(tts: _tts);
@@ -663,8 +685,12 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
       onToggleScrolling: _toggleScrolling,
       onAdjustBpm: (d) => _adjustBpm(d),
       onAnnounceNext: () => _announceNextLine(isAutomatic: false),
-      onNextSong: widget.setlistIds == null ? null : () => _handleNextInSetlist(manual: true),
-      onPrevSong: widget.setlistIds == null ? null : () => _handlePreviousInSetlist(),
+      onNextSong: widget.isMixMode
+          ? () => _handleNextInMix(manual: true)
+          : (widget.setlistIds == null ? null : () => _handleNextInSetlist(manual: true)),
+      onPrevSong: widget.isMixMode
+          ? () => _handlePreviousInMix()
+          : (widget.setlistIds == null ? null : () => _handlePreviousInSetlist()),
     );
     return handled ? KeyEventResult.handled : KeyEventResult.ignored;
   }
@@ -790,17 +816,38 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
 
   Future<void> _loadSongData() async {
     try {
-      final song = await (widget.db.select(widget.db.songs)..where((s) => s.id.equals(widget.songId))).getSingle();
+      if (widget.isMixMode) {
+        final song = _mixSongs[_mixIndex];
+        if (mounted) {
+          setState(() {
+            _song = null;
+            _fontSize = 20.0;
+            _scrollMultiplier = 1.0;
+            _bpm = song.tempo;
+            _introDuration = null;
+            _loadedContent = song.content;
+            _isLoading = false;
+            _manualPreviewCursor = null;
+            _songFinished = false;
+            _hasStarted = false;
+            _triggeredMarks.clear();
+          });
+        }
+        await _buildResolvedStopMarks();
+        return;
+      }
+
+      final song = await (widget.db.select(widget.db.songs)..where((s) => s.id.equals(widget.songId!))).getSingle();
       _song = song;
 
       final psId = await _resolvePlaylistSongId();
       bool? stopMarksOverride;
       if (psId != null) {
-        _stopMarks = await widget.db.getStopMarksForPlaylistSong(psId, widget.songId);
+        _stopMarks = await widget.db.getStopMarksForPlaylistSong(psId, widget.songId!);
         final psRow = await (widget.db.select(widget.db.playlistSongs)..where((t) => t.id.equals(psId))).getSingleOrNull();
         stopMarksOverride = psRow?.stopMarksOverride;
       } else {
-        _stopMarks = await widget.db.getStopMarksForSong(widget.songId);
+        _stopMarks = await widget.db.getStopMarksForSong(widget.songId!);
       }
       _stopMarksOverride = stopMarksOverride;
 
@@ -881,19 +928,29 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   }
 
   Future<void> _reloadStopMarks() async {
+    if (widget.isMixMode) {
+      _stopMarks = [];
+      await _buildResolvedStopMarks();
+      return;
+    }
+
     final psId = await _resolvePlaylistSongId();
     if (psId != null) {
-      _stopMarks = await widget.db.getStopMarksForPlaylistSong(psId, widget.songId);
+      _stopMarks = await widget.db.getStopMarksForPlaylistSong(psId, widget.songId!);
       final psRow = await (widget.db.select(widget.db.playlistSongs)..where((t) => t.id.equals(psId))).getSingleOrNull();
       _stopMarksOverride = psRow?.stopMarksOverride;
     } else {
-      _stopMarks = await widget.db.getStopMarksForSong(widget.songId);
+      _stopMarks = await widget.db.getStopMarksForSong(widget.songId!);
       _stopMarksOverride = null;
     }
     await _buildResolvedStopMarks();
   }
 
   Future<void> _manageStopMarks() async {
+    if (widget.isMixMode) {
+      _tts.speak(AppStrings.mixNoDatabaseLabel);
+      return;
+    }
     await showDialog(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -1145,18 +1202,22 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
 
   /// Uloží zarážku na právě viditelný (horní) řádek, případně záložně procentem.
   Future<void> _saveStopMarkAtTopLine(int bars) async {
+    if (widget.isMixMode) {
+      _tts.speak(AppStrings.mixNoDatabaseLabel);
+      return;
+    }
     final topLine = _topVisibleLineIndex();
     if (topLine != null) {
       final lines = ChordProParser.orderedLines(_loadedContent ?? '');
       final lineText = topLine < lines.length ? ChordProParser.lineText(lines[topLine]) : '';
-      await widget.db.addStopMarkAtLine(widget.songId, topLine, lineText, bars);
+      await widget.db.addStopMarkAtLine(widget.songId!, topLine, lineText, bars);
     } else {
       final ratio = _scrollController.hasClients
           ? (_scrollController.position.maxScrollExtent > 0
               ? _scrollController.offset / _scrollController.position.maxScrollExtent
               : 0.0)
           : 0.0;
-      await widget.db.addStopMark(widget.songId, ratio, bars);
+      await widget.db.addStopMark(widget.songId!, ratio, bars);
     }
     await _reloadStopMarks();
   }
@@ -1248,10 +1309,15 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   }
 
   Future<void> _handleNextInSetlist({bool manual = false}) async {
+    if (widget.isMixMode) {
+      await _handleNextInMix();
+      return;
+    }
+
     final entries = widget.setlistEntries;
     if (entries == null || entries.isEmpty) {
       if (widget.setlistIds != null) {
-        final currentIndex = widget.setlistIds!.indexOf(widget.songId);
+        final currentIndex = widget.setlistIds!.indexOf(widget.songId!);
         if (!manual && _setlistCancelled) {
           _setlistCancelled = false;
           return;
@@ -1358,10 +1424,15 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   }
 
   Future<void> _handlePreviousInSetlist() async {
+    if (widget.isMixMode) {
+      await _handlePreviousInMix();
+      return;
+    }
+
     final entries = widget.setlistEntries;
     if (entries == null || entries.isEmpty) {
       if (widget.setlistIds != null) {
-        final currentIndex = widget.setlistIds!.indexOf(widget.songId);
+        final currentIndex = widget.setlistIds!.indexOf(widget.songId!);
         if (currentIndex > 0) {
           final prevSongId = widget.setlistIds![currentIndex - 1];
           final prevSong = await (widget.db.select(widget.db.songs)..where((s) => s.id.equals(prevSongId))).getSingle();
@@ -1399,6 +1470,46 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
     }
   }
 
+  Future<void> _handleNextInMix({bool manual = false}) async {
+    if (_mixSongs.isEmpty) return;
+    if (_mixIndex < _mixSongs.length - 1) {
+      _mixIndex++;
+      final song = _mixSongs[_mixIndex];
+      final posMsg = AppStrings.mixPositionAnnouncement(_mixIndex + 1, _mixSongs.length);
+      _tts.speak("${AppStrings.mixNextSong(song.title, song.artist, _mixIndex + 1, _mixSongs.length)} $posMsg");
+      HapticFeedback.vibrate();
+      _setlistCancelled = false;
+      setState(() => _setlistAutoPending = false);
+      await _loadSongData();
+    } else {
+      _tts.speak(AppStrings.mixEndMessage);
+      HapticFeedback.heavyImpact();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppStrings.mixEndMessage), duration: const Duration(seconds: 4)),
+        );
+      }
+    }
+  }
+
+  Future<void> _handlePreviousInMix() async {
+    if (_mixSongs.isEmpty) return;
+    if (_mixIndex > 0) {
+      _mixIndex--;
+      final song = _mixSongs[_mixIndex];
+      final posMsg = AppStrings.mixPositionAnnouncement(_mixIndex + 1, _mixSongs.length);
+      _tts.speak("${AppStrings.mixPrevSong(song.title, song.artist, _mixIndex + 1, _mixSongs.length)} $posMsg");
+      HapticFeedback.vibrate();
+      _setlistCancelled = true;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      setState(() => _setlistAutoPending = false);
+      await _loadSongData();
+    } else {
+      _tts.speak("Jste na první skladbě Směsky");
+      HapticFeedback.vibrate();
+    }
+  }
+
   void _toggleScrolling() {
     if (_setlistAutoPending && (widget.setlistEntries != null || widget.setlistIds != null)) {
       final entries = widget.setlistEntries;
@@ -1411,7 +1522,7 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
           return;
         }
       } else if (widget.setlistIds != null) {
-        final idx = widget.setlistIds!.indexOf(widget.songId);
+        final idx = widget.setlistIds!.indexOf(widget.songId!);
         if (idx != -1 && idx < widget.setlistIds!.length - 1) {
           ScaffoldMessenger.of(context).hideCurrentSnackBar();
           setState(() => _setlistAutoPending = false);
@@ -1429,6 +1540,10 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
 
   /// Označí nebo odoznačí píseň jako odehranou (DOHRÁNO / PŘÍDAVEK).
   Future<void> _togglePlayed() async {
+    if (widget.isMixMode) {
+      _tts.speak(AppStrings.mixNoDatabaseLabel);
+      return;
+    }
     final song = _song;
     if (song == null) return;
     final bool newStatus = !song.isPlayed;
@@ -1553,9 +1668,17 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
   }
 
   Widget _buildAppBarTitle() {
+    if (widget.isMixMode) {
+      final base = widget.mixName ?? AppStrings.mixTitle;
+      final pos = AppStrings.mixPositionAnnouncement(_mixIndex + 1, _mixSongs.length);
+      return Semantics(
+        label: "$base. $pos",
+        child: Text(base),
+      );
+    }
     final base = _song?.title ?? "";
     if (widget.setlistIds == null) return Text(base);
-    final idx = widget.setlistIds!.indexOf(widget.songId);
+    final idx = widget.setlistIds!.indexOf(widget.songId!!);
     if (idx == -1) return Text(base);
     return Semantics(
       label: "$base. ${AppStrings.setlistPositionAnnouncement(idx + 1, widget.setlistIds!.length)}",
@@ -1578,14 +1701,14 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
           if (widget.setlistIds != null && !_isLoading)
             Semantics(
               label: AppStrings.setlistPositionAnnouncement(
-                widget.setlistIds!.indexOf(widget.songId) + 1,
+                widget.setlistIds!.indexOf(widget.songId!) + 1,
                 widget.setlistIds!.length,
               ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 child: Chip(
                   label: Text(
-                    "${widget.setlistIds!.indexOf(widget.songId) + 1}/${widget.setlistIds!.length}",
+                    "${widget.setlistIds!.indexOf(widget.songId!) + 1}/${widget.setlistIds!.length}",
                     style: const TextStyle(fontSize: 11),
                   ),
                   backgroundColor: Colors.blue.withOpacity(0.15),
@@ -1605,14 +1728,15 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
                 ),
               ),
             ),
-          IconButton(
-            icon: const Icon(Icons.ios_share),
-            tooltip: AppStrings.shareButtonLabel,
-            onPressed: () async {
-              final song = _song;
-              final content = _loadedContent;
-              if (song == null || content == null) return;
-              final marks = await widget.db.getStopMarksForSong(song.id);
+          if (!widget.isMixMode)
+            IconButton(
+              icon: const Icon(Icons.ios_share),
+              tooltip: AppStrings.shareButtonLabel,
+              onPressed: () async {
+                final song = _song;
+                final content = _loadedContent;
+                if (song == null || content == null) return;
+                final marks = await widget.db.getStopMarksForSong(song.id);
               final stopMaps = marks.map((m) => {'lineText': m.lineText, 'lineIndex': m.lineIndex, 'bars': m.durationBars}).toList();
               showSongShareDialog(
                 context,
@@ -1793,6 +1917,34 @@ class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateM
       floatingActionButton: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
+          if (widget.isMixMode && _mixSongs.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Semantics(
+                label: AppStrings.mixSkipPrevLabel,
+                button: true,
+                child: FloatingActionButton.small(
+                  heroTag: 'mixPrevSongFAB',
+                  tooltip: AppStrings.mixSkipPrevLabel,
+                  onPressed: _handlePreviousInMix,
+                  child: const Icon(Icons.skip_previous),
+                ),
+              ),
+            ),
+          if (widget.isMixMode && _mixSongs.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Semantics(
+                label: AppStrings.mixSkipNextLabel,
+                button: true,
+                child: FloatingActionButton.small(
+                  heroTag: 'mixNextSongFAB',
+                  tooltip: AppStrings.mixSkipNextLabel,
+                  onPressed: () => _handleNextInMix(manual: true),
+                  child: const Icon(Icons.skip_next),
+                ),
+              ),
+            ),
           // Setlist: předchozí / další (B2) - přístupné i bez koncertního režimu
           if (widget.setlistIds != null && widget.setlistIds!.length > 1)
             Padding(

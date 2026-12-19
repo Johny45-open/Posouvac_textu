@@ -22,6 +22,7 @@ import 'app_progress_indicator.dart';
 import 'tuner.dart';
 import 'app_strings.dart';
 import 'song_export.dart';
+import 'mix_model.dart';
 import 'qr_scan_page.dart';
 import 'update_checker.dart';
 import 'update_dialogs.dart';
@@ -646,6 +647,64 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
+  Future<void> _openMixFile() async {
+    final picked = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+    );
+    if (picked.isEmpty || picked.single.path == null) return;
+    final path = picked.single.path!;
+    final file = File(path);
+    String jsonText;
+    try {
+      final bytes = await file.readAsBytes();
+      jsonText = utf8.decode(bytes);
+    } catch (_) {
+      if (mounted) {
+        _tts.speak(AppStrings.mixParseError);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppStrings.mixParseError), duration: const Duration(seconds: 4)),
+        );
+      }
+      return;
+    }
+
+    MixSet? mixSet;
+    try {
+      mixSet = MixSet.tryParse(jsonText);
+    } on FormatException catch (e) {
+      if (mounted) {
+        _tts.speak(e.message ?? AppStrings.mixParseError);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? AppStrings.mixParseError), duration: const Duration(seconds: 4)),
+        );
+      }
+      return;
+    }
+    if (mixSet == null) {
+      if (mounted) {
+        _tts.speak(AppStrings.mixParseError);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppStrings.mixParseError), duration: const Duration(seconds: 4)),
+        );
+      }
+      return;
+    }
+
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => PlayerPage(
+          db: widget.db,
+          mixSongs: mixSet!.songs,
+          mixName: mixSet!.name,
+          mixIndex: 0,
+        ),
+      ),
+    );
+  }
+
   Future<void> _deleteSong(SongEntry song) async {
     final confirm = await showDialog<bool>(
       context: context,
@@ -913,6 +972,14 @@ class _LibraryPageState extends State<LibraryPage> {
                 } catch (e) {
                   _tts.speak("Export se nezdařil.");
                 }
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.queue_music),
+              title: Text(AppStrings.mixMenuLabel),
+              onTap: () async {
+                Navigator.pop(context);
+                await _openMixFile();
               },
             ),
             const Divider(),

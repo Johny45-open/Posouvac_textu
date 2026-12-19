@@ -728,4 +728,36 @@ class AppStrings {
       : "Bude obnoveno $songs písní ze zálohy $date. Současný obsah knihovny bude nahrazen obsahem zálohy.";
   static String get restoreConfirmButton => isInformal ? "Obnovit" : "Obnovit";
   static String get restoreSuccess => isInformal ? "Knihovna obnovena ze zálohy." : "Knihovna byla obnovena ze zálohy.";
+
+  // --- SMĚSKA ---
+  static String get mixTitle => isInformal ? "Směska" : "Směska";
+  static String get mixMenuLabel => isInformal ? "Otevřít Směsku" : "Otevřít Směsku";
+  static String get mixImportTitle => isInformal ? "Vyber soubor Směsky" : "Vyberte soubor Směsky";
+  static String get mixImportDescription => isInformal
+      ? "Soubor .mix.json z PC editoru"
+      : "Soubor .mix.json vytvořený v PC editoru";
+  static String get mixImportFileLabel => "Soubor .mix.json";
+  static String get mixInvalidType => "Neplatný typ souboru. Očekáváno 'posouvac_mix'.";
+  static String get mixInvalidVersion => "Nepodporovaná verze Směsky. Očekáváno verze 1.";
+  static String get mixEmpty => "Směska je prázdná, nelze spustit.";
+  static String get mixMissingContent => 'Skladba "{0}" chybí obsah (content).';
+  static String get mixMissingTitle => 'Skladba v Směsce chybí název (title).';
+  static String get mixParseError => 'Směsku se nepodařilo načíst.';
+  static String mixPositionAnnouncement(int current, int total) =>
+      isInformal ? "Skladba $current z $total ve Směsce" : "Skladba $current z $total ve Směsce";
+  static String mixNextSong(String title, String artist, int current, int total) =>
+      isInformal ? "Další ve Směsce: $title od $artist, skladba $current z $total"
+          : "Následuje skladba $title od interpreta $artist, skladba $current z $total ve Směsce.";
+  static String mixPrevSong(String title, String artist, int current, int total) =>
+      isInformal ? "Předchozí ve Směsce: $title od $artist, skladba $current z $total"
+          : "Předchozí skladba $title od interpreta $artist, skladba $current z $total ve Směsce.";
+  static String get mixEndMessage => isInformal
+      ? "A je to! Celá Směska dohrána."
+      : "Konec Směsky. Všechny skladby byly odehrány.";
+  static String get mixSkipNextLabel => isInformal ? "Další skladba ve Směsce" : "Další skladba ve Směsce";
+  static String get mixSkipPrevLabel => isInformal ? "Předchozí skladba ve Směsce" : "Předchozí skladba ve Směsce";
+  static String get mixNoDatabaseLabel => isInformal
+      ? "Směska – žádný zápis do knihovny"
+      : "Směska – skladby nejsou ukládány do běžné knihovny";
+  static String get mixStopMarkFromText => isInformal ? "Pauza z textu funguje" : "Pauza z direktivy v textu funguje bez databáze";
 }
